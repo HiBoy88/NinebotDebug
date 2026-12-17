@@ -16,6 +16,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.UUID;
@@ -42,6 +43,39 @@ final class VehicleBleClient {
     private static final int DIS_BOARD_ID = 0x01;
     private static final int TFT_BOARD_ID = 0x23;
     private static final int PROTOCOL2_BT_ID = 0x3E;
+
+    // Route only the handshake; all DIS/TFT and diagnostic commands remain on their original boards.
+    private enum HandshakePeer {
+        STANDARD(0x04), COMPATIBLE(0x09);
+
+        final int board;
+
+        HandshakePeer(int board) { this.board = board; }
+
+        byte[] request(int command, byte[] payload) {
+            return buildBoardPlainFrame(board, command, 0, payload);
+        }
+
+        boolean matches(byte[] frame, int command, int minimumLength) {
+            return frame.length >= minimumLength && frame[3] == board && frame[5] == command
+                    && (this == STANDARD || frame[4] == PROTOCOL2_BT_ID);
+        }
+    }
+
+    private static boolean matchesCompatibilityTarget(BluetoothDevice device, String broadcastName) {
+        if (BuildConfig.BLE_COMPAT_TARGET.isEmpty() || broadcastName == null
+                || !broadcastName.matches("N9DF[A-Z0-9]{10}")) return false;
+        String address = device.getAddress();
+        if (address == null) return false;
+        try {
+            byte[] actual = MessageDigest.getInstance("SHA-256")
+                    .digest((broadcastName + "|" + address).getBytes(StandardCharsets.US_ASCII));
+            return MessageDigest.isEqual(hex(BuildConfig.BLE_COMPAT_TARGET), actual);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
     private static final int CMD_IAP_BEGIN = 7;
     private static final int CMD_IAP_WRITE = 8;
     private static final int CMD_IAP_CRC = 9;
@@ -129,6 +163,7 @@ final class VehicleBleClient {
     private volatile boolean assumeNoResponseCallbacksMissing;
     private volatile int negotiatedMtu = 23;
     private String deviceName;
+    private volatile HandshakePeer handshakePeer = HandshakePeer.STANDARD;
     private byte[] authParameter;
     private byte[] serialBytes;
     private String serial;
@@ -140,7 +175,7 @@ final class VehicleBleClient {
         this.listener = listener;
     }
 
-    synchronized void connect(BluetoothDevice device, String advertisedName) {
+    synchronized void connect(BluetoothDevice device, String advertisedName, String broadcastName) {
         disconnect("正在重新建立车辆连接", new IllegalStateException("Bluetooth connection replaced"), false);
         receiveBuffer.reset();
         counter = 2;
@@ -149,7 +184,9 @@ final class VehicleBleClient {
         writeInProgress = false;
         assumeNoResponseCallbacksMissing = false;
         try {
-            deviceName = advertisedName;
+            handshakePeer = matchesCompatibilityTarget(device, broadcastName)
+                    ? HandshakePeer.COMPATIBLE : HandshakePeer.STANDARD;
+            deviceName = handshakePeer == HandshakePeer.COMPATIBLE ? broadcastName : advertisedName;
             if (deviceName == null || deviceName.isEmpty()) {
                 deviceName = device.getName();
             }
@@ -1413,15 +1450,11 @@ final class VehicleBleClient {
     }
 
     CompletableFuture<Identity> precomm() {
-        Pending request = newPending(
-                frame -> frame.length >= 37
-                        && frame[3] == 0x04
-                        && frame[5] == 0x5B,
-                6000,
-                true
-        );
+        HandshakePeer peer = handshakePeer;
+        String boundSerial = peer == HandshakePeer.COMPATIBLE ? deviceName : null;
+        Pending request = newPending(frame -> peer.matches(frame, 0x5B, 37), 6000, true);
         try {
-            sendInitial(hex("5AA5003E045B00"));
+            sendInitial(peer.request(0x5B, new byte[0]));
         } catch (Exception exception) {
             completeExceptionally(request, exception);
         }
@@ -1436,7 +1469,11 @@ final class VehicleBleClient {
             if (!serial.matches("[A-Z0-9]{14}")) {
                 throw new IllegalStateException("车辆未返回有效的 14 字节序列号");
             }
-            Identity identity = new Identity(savedKey, authParameter.clone(), serialBytes.clone(), serial);
+            if (boundSerial != null && !boundSerial.equals(serial)) {
+                throw new IllegalStateException("车辆身份与目标广播不符，已停止连接");
+            }
+            Identity identity = new Identity(savedKey, authParameter.clone(), serialBytes.clone(),
+                    serial, peer, request.connection);
             listener.onIdentity(identity);
             return identity;
         });
@@ -1448,19 +1485,31 @@ final class VehicleBleClient {
         });
     }
 
+    private boolean isCurrentHandshake(Identity identity) {
+        return (identity.peer == HandshakePeer.STANDARD && handshakePeer == HandshakePeer.STANDARD)
+                || (gatt != null && identity.connection == gatt && identity.peer == handshakePeer);
+    }
+
+    private void requireCurrentHandshake(Identity identity) {
+        if (!isCurrentHandshake(identity)) throw new IllegalStateException("车辆连接已更换");
+    }
+
     CompletableFuture<Void> login(Identity identity, byte[] key16) {
         if (!identity.savedKey) {
             return failedVoid("车辆没有已保存的 BLE 密码，请先临时配对");
         }
         listener.onStatus("正在使用本机保存的密钥认证…");
         try {
-            encryption.establish(key16, identity.authParameter);
-            counter = 2;
-            highestReceived = -1;
+            synchronized (this) {
+                requireCurrentHandshake(identity);
+                encryption.establish(key16, identity.authParameter);
+                counter = 2;
+                highestReceived = -1;
+            }
         } catch (Exception exception) {
             return failedVoid(exception.getMessage());
         }
-        return authenticate(identity.serialBytes);
+        return authenticate(identity);
     }
 
     CompletableFuture<byte[]> pair() {
@@ -1471,13 +1520,17 @@ final class VehicleBleClient {
         if (identity == null) {
             return failedPair("vehicle identity is unavailable");
         }
+        if (!isCurrentHandshake(identity)) return failedPair("车辆连接已更换");
         CompletableFuture<byte[]> chain = new CompletableFuture<>();
             scheduler.execute(() -> {
                 byte[] secret = NinebotEncryption2.randomBytes(32);
                 try {
-                    encryption.establish(Arrays.copyOfRange(secret, 0, 16), identity.authParameter);
-                    counter = 2;
-                    highestReceived = -1;
+                    synchronized (VehicleBleClient.this) {
+                        requireCurrentHandshake(identity);
+                        encryption.establish(Arrays.copyOfRange(secret, 0, 16), identity.authParameter);
+                        counter = 2;
+                        highestReceived = -1;
+                    }
                 } catch (Exception exception) {
                     chain.completeExceptionally(exception);
                     return;
@@ -1491,10 +1544,13 @@ final class VehicleBleClient {
                         return;
                     }
                     try {
-                        sendEncryptedNoWait(concat(
-                                hex("5AA50E3E045D00"),
-                                identity.serialBytes
-                        ));
+                        byte[] wire;
+                        synchronized (VehicleBleClient.this) {
+                            requireCurrentHandshake(identity);
+                            wire = encryption.encryptFrame(nextCounter(),
+                                    identity.peer.request(0x5D, identity.serialBytes));
+                        }
+                        writeWire(wire, 1500, identity.connection);
                     } catch (Exception exception) {
                         chain.completeExceptionally(exception);
                         return;
@@ -1513,26 +1569,25 @@ final class VehicleBleClient {
             byte[] secret,
             CompletableFuture<byte[]> chain
     ) {
+        Pending request;
         try {
-            encryption.establishPairing(identity.authParameter);
-            receiveBuffer.reset();
-            highestReceived = -1;
+            synchronized (this) {
+                requireCurrentHandshake(identity);
+                encryption.establishPairing(identity.authParameter);
+                receiveBuffer.reset();
+                highestReceived = -1;
+                request = newPending(
+                        frame -> identity.peer.matches(frame, 0x5C, 7) && frame[6] != 0,
+                        60000, false);
+            }
         } catch (Exception exception) {
             chain.completeExceptionally(exception);
             return;
         }
-
-        Pending request = newPending(
-                frame -> frame.length >= 7
-                        && frame[3] == 0x04
-                        && frame[5] == 0x5C
-                        && frame[6] != 0,
-                60000,
-                false
-        );
         request.ignoreMacMismatch = true;
         request.interim = frame -> {
-            if (frame[6] == 0) {
+            if (frame[6] == 0 && (identity.peer == HandshakePeer.STANDARD
+                    || identity.peer.matches(frame, 0x5C, 7))) {
                 listener.onStatus("请在车辆按键上确认配对，最多等待 60 秒…");
             }
         };
@@ -1546,9 +1601,12 @@ final class VehicleBleClient {
                 return;
             }
             try {
-                encryption.establish(Arrays.copyOfRange(secret, 0, 16), identity.authParameter);
-                receiveBuffer.reset();
-                authenticate(identity.serialBytes).whenComplete((unused, authError) -> {
+                synchronized (this) {
+                    requireCurrentHandshake(identity);
+                    encryption.establish(Arrays.copyOfRange(secret, 0, 16), identity.authParameter);
+                    receiveBuffer.reset();
+                }
+                authenticate(identity).whenComplete((unused, authError) -> {
                     if (authError != null) {
                         chain.completeExceptionally(authError);
                     } else {
@@ -1562,27 +1620,22 @@ final class VehicleBleClient {
             }
         });
         try {
-            sendEncryptedRequest(concat(hex("5AA5203E045C00"), secret), request);
+            sendEncryptedRequest(identity.peer.request(0x5C, secret), request);
             listener.onStatus("配对请求已发送，请在车辆按键上确认…");
         } catch (Exception exception) {
             completeExceptionally(request, exception);
         }
     }
 
-    private CompletableFuture<Void> authenticate(byte[] vehicleSerialBytes) {
-        Pending request = newPending(
-                frame -> frame.length >= 7
-                        && frame[3] == 0x04
-                        && frame[5] == 0x5D,
-                6000,
-                false
-        );
+    private CompletableFuture<Void> authenticate(Identity identity) {
+        Pending request;
+        synchronized (this) {
+            requireCurrentHandshake(identity);
+            request = newPending(frame -> identity.peer.matches(frame, 0x5D, 7), 6000, false);
+        }
         request.ignoreMacMismatch = true;
         try {
-            sendEncryptedRequest(
-                    concat(hex("5AA50E3E045D00"), vehicleSerialBytes),
-                    request
-            );
+            sendEncryptedRequest(identity.peer.request(0x5D, identity.serialBytes), request);
         } catch (Exception exception) {
             completeExceptionally(request, exception);
         }
@@ -1590,6 +1643,7 @@ final class VehicleBleClient {
             if (frame[6] != 1) {
                 throw new IllegalStateException("车辆拒绝认证");
             }
+            requireCurrentHandshake(identity);
             authenticated = true;
             listener.onAuthenticated();
         });
@@ -1818,6 +1872,8 @@ final class VehicleBleClient {
         byte[] plain;
         if (request.initial) {
             plain = encryption.decryptInitial(wire);
+            if (handshakePeer == HandshakePeer.COMPATIBLE
+                    && !Arrays.equals(wire, encryption.encryptInitial(plain))) return;
         } else {
             NinebotEncryption2.DecryptedFrame decoded = encryption.decryptFrame(wire);
             if (!decoded.valid) {
@@ -2045,12 +2101,17 @@ final class VehicleBleClient {
         final byte[] authParameter;
         final byte[] serialBytes;
         final String serial;
+        private final HandshakePeer peer;
+        private final BluetoothGatt connection;
 
-        Identity(boolean savedKey, byte[] authParameter, byte[] serialBytes, String serial) {
+        Identity(boolean savedKey, byte[] authParameter, byte[] serialBytes, String serial,
+                 HandshakePeer peer, BluetoothGatt connection) {
             this.savedKey = savedKey;
             this.authParameter = authParameter;
             this.serialBytes = serialBytes;
             this.serial = serial;
+            this.peer = peer;
+            this.connection = connection;
         }
     }
 

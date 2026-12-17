@@ -4,6 +4,10 @@ plugins {
 
 def keystorePropertiesFile = rootProject.file("keystore.properties")
 def keystoreProperties = new Properties()
+def bleCompatTarget = providers.environmentVariable("NINEBOT_BLE_COMPAT_TARGET").getOrElse("")
+if (bleCompatTarget && !(bleCompatTarget ==~ /[a-f0-9]{64}/)) {
+    throw new GradleException("NINEBOT_BLE_COMPAT_TARGET must be a SHA-256 digest")
+}
 if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
 }
@@ -18,6 +22,7 @@ android {
         targetSdk 34
         versionCode 84
         versionName "2.9.0"
+        buildConfigField "String", "BLE_COMPAT_TARGET", '"'+bleCompatTarget+'"'
     }
 
     signingConfigs {

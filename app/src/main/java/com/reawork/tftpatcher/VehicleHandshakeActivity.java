@@ -1543,7 +1543,7 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
                 ? hit.advertisedName == null ? "(unnamed)" : hit.advertisedName
                 : modelName)
                 + "…");
-        client.connect(hit.device, hit.advertisedName);
+        client.connect(hit.device, hit.advertisedName, hit.broadcastName);
     }
 
     private void selectFirmwareForVehicle(String serial) {
@@ -3519,6 +3519,7 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
             String name = result.getScanRecord() == null
                     ? null
                     : result.getScanRecord().getDeviceName();
+            String broadcastName = (name == null || name.trim().isEmpty()) ? null : name.trim();
             if (name == null || name.trim().isEmpty()) {
                 try {
                     name = device.getName();
@@ -3533,6 +3534,7 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
             LinkedHashSet<UUID> serviceSet = new LinkedHashSet<>();
             LinkedHashSet<Integer> manufacturerSet = new LinkedHashSet<>();
             if (existing != null) {
+                if (broadcastName == null) broadcastName = existing.broadcastName;
                 serviceSet.addAll(existing.services);
                 manufacturerSet.addAll(existing.manufacturerIds);
             }
@@ -3553,6 +3555,7 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
                     new ScanHit(
                             device,
                             trimmedName,
+                            broadcastName,
                             result.getRssi(),
                             new ArrayList<>(serviceSet),
                             new ArrayList<>(manufacturerSet)
@@ -3598,6 +3601,7 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
     private static final class ScanHit {
         final BluetoothDevice device;
         final String advertisedName;
+        final String broadcastName;
         final int rssi;
         final List<UUID> services;
         final List<Integer> manufacturerIds;
@@ -3605,12 +3609,14 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
         ScanHit(
                 BluetoothDevice device,
                 String advertisedName,
+                String broadcastName,
                 int rssi,
                 List<UUID> services,
                 List<Integer> manufacturerIds
         ) {
             this.device = device;
             this.advertisedName = advertisedName;
+            this.broadcastName = broadcastName;
             this.rssi = rssi;
             this.services = services;
             this.manufacturerIds = manufacturerIds;
